@@ -1,2 +1,2 @@
 # savor 
-# Note - Built with Claude
+- Built With Claude
