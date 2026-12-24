@@ -1,5 +1,5 @@
 import * as S from './store.js';
-import { nearby, searchByName, searchCities } from './places.js';
+import { getKey, setKey, mapLibrary, reason, known, nearby, searchByName, lookup, searchCities } from './places.js';
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
@@ -61,6 +61,57 @@ const catTags = (place) => {
 };
 const meta = (parts) => { const t = parts.filter(Boolean).join(' · '); return t ? `<span class="meta">${esc(t)}</span>` : ''; };
 const saved = (id) => state.places.find((p) => p.id === id);
+const savedFor = (place) => S.findSaved(state, place);
+
+// ---------- names from Google ----------
+// Google's names can't be stored, so saved places are filled in as they come on screen.
+const view = (p) => ({ ...p, ...known(p.id) });
+const asking = new Set();
+const problems = new Map(); // place id -> why its name didn't load
+let blocked = ''; // set when Google refuses everything, so the app stops asking
+const NO_NAME = { key: 'Name needs your Google key', limit: 'Name is back after the daily limit resets', gone: 'No longer on Google', network: 'Name needs a connection' };
+const nameOf = (p) => esc(p.name) || NO_NAME[getKey() ? blocked || problems.get(p.id) : 'key'] || 'Loading name…';
+const nameLine = (p) => `<span class="name ${p.name ? '' : 'waiting'}" ${S.isGoogle(p.id) && !known(p.id) ? `data-lookup="${esc(p.id)}"` : ''}>${nameOf(p)}</span>`;
+
+let redraw;
+const renderSoon = () => { clearTimeout(redraw); redraw = setTimeout(() => { if (tab !== 'search') render(); }, 60); };
+async function fill(id) {
+  if (known(id) || asking.has(id) || problems.has(id) || blocked || !getKey()) return;
+  asking.add(id);
+  try {
+    const found = await lookup(id);
+    if (saved(id)) {
+      state = S.setCoords(state, id, found);
+      try { S.save(state); } catch { /* only the position, which can be asked for again */ }
+    }
+  } catch (e) {
+    const why = reason(e);
+    if (why === 'key' || why === 'limit') blocked = why; else problems.set(id, why);
+  }
+  asking.delete(id);
+  renderSoon();
+}
+const onScreen = new IntersectionObserver((entries) => {
+  for (const e of entries) if (e.isIntersecting) fill(e.target.dataset.lookup);
+}, { rootMargin: '150px' });
+function fillVisible(root) {
+  onScreen.disconnect();
+  $$('[data-lookup]', root).forEach((el) => onScreen.observe(el));
+}
+function retryNames() { problems.clear(); blocked = ''; render(); }
+window.addEventListener('online', retryNames);
+window.gm_authFailure = () => {
+  blocked = 'key';
+  search.status = 'key';
+  render();
+};
+const GMAPS = '<span class="gmaps" translate="no">Google Maps</span>';
+function listCredit(rows) {
+  if (!rows.some((p) => S.isGoogle(p.id))) return '';
+  const stuck = !getKey() || blocked === 'key' ? '<button data-act="key">Set up Google</button>'
+    : blocked || rows.some((p) => problems.get(p.id) === 'network') ? '<button data-act="names">Load names again</button>' : '';
+  return `<p class="credit">${GMAPS} ${stuck}</p>`;
+}
 const empty = (title, body, button = '') => `<div class="empty"><h2>${title}</h2><p>${body}</p>${button}</div>`;
 
 // ---------- screens ----------
@@ -72,7 +123,7 @@ function render() {
 
 function renderList() {
   const total = S.listRated(state).length;
-  const rows = S.listRated(state, { ...filter, origin: me });
+  const rows = S.listRated(state, { ...filter, origin: me }).map(view);
   const extra = [filter.minScore ? `${fmtScore(filter.minScore)}+` : '', filter.maxKm ? `Within ${distanceLabel(filter.maxKm)}` : ''].filter(Boolean).join(', ');
   $('#list-filters').innerHTML = total ? `<button class="chip plain" data-act="filter" aria-pressed="${!!extra}">${icon('filter')}${extra || 'Filter'}</button>${state.categories.map((c) =>
     `<button class="chip" style="--c:${c.color}" data-filter-cat="${esc(c.id)}" aria-pressed="${filter.categoryIds.includes(c.id)}">${esc(c.emoji)} ${esc(c.name)}</button>`).join('')}` : '';
@@ -80,9 +131,10 @@ function renderList() {
   if (!total) html += empty('Nothing rated yet', 'Find a place you’ve been to and give it your own score out of 10.', '<button class="btn main" data-go="search">Find a restaurant</button>');
   else if (!rows.length) html += empty('No matches', 'None of your restaurants fit these filters.', '<button class="btn" data-act="clear-filters">Clear filters</button>');
   else {
-    html += `<ul class="rows">${rows.map((p) => `<li><button class="row" data-open="${esc(p.id)}">${scoreBadge(p.score)}<span class="row-text"><span class="name">${esc(p.name)}</span>${meta([fmtDistance(p), p.address])}${catTags(p)}</span></button></li>`).join('')}</ul>`;
+    html += `<ul class="rows">${rows.map((p) => `<li><button class="row" data-open="${esc(p.id)}">${scoreBadge(p.score)}<span class="row-text">${nameLine(p)}${meta([fmtDistance(p), p.address])}${catTags(p)}</span></button></li>`).join('')}</ul>${listCredit(rows)}`;
   }
   $('#list-body').innerHTML = html;
+  fillVisible($('#list-body'));
 }
 
 function installTip() {
@@ -93,10 +145,11 @@ function installTip() {
 }
 
 function renderWant() {
-  const rows = S.listWant(state);
+  const rows = S.listWant(state).map(view);
   $('#want-body').innerHTML = rows.length
-    ? `<ul class="rows">${rows.map((p) => `<li><button class="row" data-open="${esc(p.id)}"><span class="row-text"><span class="name">${esc(p.name)}</span>${meta([fmtDistance(p), p.address])}${p.notes ? `<span class="meta">${esc(p.notes)}</span>` : ''}${catTags(p)}</span></button><button class="rate" data-rate="${esc(p.id)}" aria-label="Rate ${esc(p.name)}">Rate</button></li>`).join('')}</ul>`
+    ? `<ul class="rows">${rows.map((p) => `<li><button class="row" data-open="${esc(p.id)}"><span class="row-text">${nameLine(p)}${meta([fmtDistance(p), p.address])}${p.notes ? `<span class="meta">${esc(p.notes)}</span>` : ''}${catTags(p)}</span></button><button class="rate" data-rate="${esc(p.id)}" aria-label="Rate ${nameOf(p)}">Rate</button></li>`).join('')}</ul>${listCredit(rows)}`
     : empty('No places saved', 'Tap the bookmark next to a search result to save it for later.', '<button class="btn main" data-go="search">Find a restaurant</button>');
+  fillVisible($('#want-body'));
 }
 
 function renderCats() {
@@ -109,88 +162,128 @@ function renderCats() {
 }
 
 // ---------- search ----------
-let map, pins, meDot;
-function setupMap() {
-  if (map || !window.L) return;
-  map = L.map('map', { zoomControl: false }).setView([39.8, -98.6], 3);
-  L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>' }).addTo(map);
-  map.attributionControl.setPrefix(false);
-  pins = L.layerGroup().addTo(map);
-  map.on('dragend', () => { $('#search-area').hidden = false; });
+let map, mapStarted = false, Pin, pins = [], meDot;
+async function setupMap() {
+  if (mapStarted) return;
+  mapStarted = true;
+  try {
+    const { Map: GoogleMap, OverlayView } = await mapLibrary();
+    // An HTML pin, so it can show your score in the app's own style.
+    Pin = class extends OverlayView {
+      constructor(place, el) { super(); this.place = place; this.el = el; this.setMap(map); }
+      onAdd() { OverlayView.preventMapHitsFrom(this.el); this.getPanes().overlayMouseTarget.append(this.el); }
+      draw() {
+        const at = this.getProjection()?.fromLatLngToDivPixel(new google.maps.LatLng(this.place.lat, this.place.lon));
+        if (at) { this.el.style.left = at.x + 'px'; this.el.style.top = at.y + 'px'; }
+      }
+      onRemove() { this.el.remove(); }
+    };
+    map = new GoogleMap($('#map'), {
+      center: { lat: 39.8, lng: -98.6 }, zoom: 3, disableDefaultUI: true, clickableIcons: false,
+      gestureHandling: 'greedy', colorScheme: 'FOLLOW_SYSTEM',
+    });
+    map.addListener('dragend', () => { $('#search-area').hidden = false; });
+    drawPins();
+    aim();
+  } catch (e) { mapStarted = false; console.warn('Map failed:', e); } // the search reports the problem
+}
+// Point the map at what was just searched.
+function aim() {
+  if (!map) return;
+  const close = $('#q').value.trim().length >= 2 ? search.results.filter(isClose) : [];
+  if (close.length > 1) {
+    const lats = close.map((p) => p.lat), lons = close.map((p) => p.lon);
+    map.fitBounds({ north: Math.max(...lats), south: Math.min(...lats), east: Math.max(...lons), west: Math.min(...lons) }, 30);
+    return;
+  }
+  const c = close[0] || search.origin;
+  if (c) { map.setCenter({ lat: c.lat, lng: c.lon }); map.setZoom(16); }
 }
 
 function drawPins() {
   if (!map) return;
-  pins.clearLayers();
-  for (const p of search.results) {
-    const s = saved(p.id);
+  pins.forEach((p) => p.setMap(null));
+  pins = search.results.map((p) => {
+    const s = savedFor(p);
     const rated = s?.status === 'rated';
-    L.marker([p.lat, p.lon], {
-      title: p.name, alt: p.name, zIndexOffset: s ? 500 : 0,
-      icon: L.divIcon({ className: `pin ${rated ? 'scored' : s ? 'want' : ''}`, iconSize: [36, 36], html: `<span>${rated ? fmtScore(s.score) : ''}</span>` }),
-    }).on('click', () => openPlace(p)).addTo(pins);
-  }
+    const el = document.createElement('button');
+    el.type = 'button';
+    el.className = 'pin' + (rated ? ' scored' : s ? ' want' : '');
+    el.title = p.name;
+    el.setAttribute('aria-label', p.name);
+    el.append(document.createElement('span'));
+    if (rated) el.firstChild.textContent = fmtScore(s.score);
+    el.addEventListener('click', () => openPlace(p));
+    return new Pin(p, el);
+  });
   drawMe();
 }
 function drawMe() {
   if (!map || !me) return;
-  if (meDot) meDot.setLatLng([me.lat, me.lon]);
-  else meDot = L.marker([me.lat, me.lon], { interactive: false, keyboard: false, icon: L.divIcon({ className: 'pin me', iconSize: [36, 36], html: '<span></span>' }) }).addTo(map);
+  if (meDot) { meDot.place = me; meDot.draw(); return; }
+  const el = document.createElement('div');
+  el.className = 'pin me';
+  el.append(document.createElement('span'));
+  meDot = new Pin(me, el);
 }
 
 function renderSearch() {
-  setupMap();
-  map?.invalidateSize();
+  const refused = ['setup', 'key'].includes(search.status);
+  $('#map-wrap').hidden = refused;
+  if (!refused) setupMap();
   $('#near').innerHTML = `${icon('pin')}<span>Near: ${esc(search.label)}</span>`;
   const query = $('#q').value.trim();
   const addOwn = '<button class="btn wide" data-act="manual">Add a place myself</button>';
   let html;
-  if (search.status === 'locating') html = empty('Finding you…', 'Allow location when your phone asks.', '<button class="btn" data-act="city">Choose a city instead</button>');
+  if (search.status === 'setup') html = empty('Connect Google Maps', 'Search uses Google, which needs a key of your own. You only set it up once.', '<button class="btn main" data-act="key">Set up Google</button>');
+  else if (search.status === 'key') html = empty('Google didn’t accept your key', 'Check that the key is complete, billing is on, and both APIs are turned on. New keys can take a few minutes to work.', '<button class="btn main" data-act="key">Check the key</button><button class="btn" data-act="reload">Try again</button>');
+  else if (search.status === 'limit') html = empty('Search limit reached', 'You’ve reached the limit set in your Google account. Try again tomorrow.', addOwn);
+  else if (search.status === 'locating') html = empty('Finding you…', 'Allow location when your phone asks.', '<button class="btn" data-act="city">Choose a city instead</button>');
   else if (search.status === 'no-location') html = empty('Can’t see your location', esc(search.error), '<button class="btn main" data-act="city">Choose a city</button><button class="btn" data-act="locate">Try location again</button>');
   else if (search.status === 'loading' && !search.results.length) html = empty('Searching…', query ? `Looking for “${esc(query)}”.` : 'Looking for places nearby.');
   else if (search.status === 'error') html = empty('Search didn’t work', 'Check your connection and try again.', `<button class="btn main" data-act="retry">Try again</button>${addOwn}`);
-  else if (!search.results.length) html = empty('Nothing found', query ? 'Check the spelling, or add the place yourself.' : 'There are no mapped places close by.', addOwn);
+  else if (!search.results.length) html = empty('Nothing found', query ? 'Check the spelling, or add the place yourself.' : 'There are no restaurants close by.', addOwn);
   else {
     html = `<h2 class="section-title">${!query ? 'Nearby' : isClose(search.results[0]) ? 'Results' : 'No matches nearby. Farther away:'}</h2><ul class="rows">${search.results.map((p) => {
-      const s = saved(p.id);
+      const s = savedFor(p);
       const side = s?.status === 'rated' ? scoreBadge(s.score, 'small')
         : `<button class="side ${s ? 'on' : ''}" data-want="${esc(p.id)}" aria-label="${s ? 'Saved to Want to Try' : 'Save to Want to Try'}: ${esc(p.name)}">${icon('mark')}</button>`;
-      return `<li><button class="row" data-open="${esc(p.id)}"><span class="row-text"><span class="name">${esc(p.name)}</span>${meta([p.kind, fmtDistance(p)])}${meta([p.address])}</span></button>${side}</li>`;
+      return `<li><button class="row" data-open="${esc(p.id)}"><span class="row-text"><span class="name">${esc(p.name)}</span>${meta([p.closed && 'Permanently closed', p.kind, fmtDistance(p)])}${meta([p.address])}</span></button>${side}</li>`;
     }).join('')}</ul><div style="padding-top:18px">${addOwn}</div>`;
   }
-  $('#search-body').innerHTML = `${html}<p class="credit">Places from <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a>, searched with Photon.</p>`;
+  $('#search-body').innerHTML = `${html}<p class="credit">${GMAPS} · <a href="https://maps.google.com/help/terms_maps/" target="_blank" rel="noopener">Terms</a> · <a href="https://policies.google.com/privacy" target="_blank" rel="noopener">Privacy</a> · <button data-act="key">Google key</button></p>`;
   drawPins();
 }
 
 const isClose = (p) => !search.origin || S.distanceKm(search.origin, p) < 50;
 
 async function runSearch({ moveMap = true } = {}) {
-  search.run?.abort();
+  if (!getKey()) { needKey(); return; }
   const query = $('#q').value.trim();
-  if (query.length < 2 && !search.origin) return locate();
-  const run = new AbortController();
-  search.run = run;
+  if (query.length < 2 && !search.origin) { locate(); return; }
+  const run = search.run = {};
   search.status = 'loading';
   search.results = [];
   $('#search-area').hidden = true;
   if (tab === 'search') renderSearch();
-  const timer = setTimeout(() => run.abort(), 15000);
-  let ok = true, results = [];
+  let status = 'done', results = [];
   try {
-    results = query.length < 2 ? await nearby(search.origin, run.signal) : await searchByName(query, search.origin, run.signal);
-  } catch { ok = false; }
-  clearTimeout(timer);
+    results = query.length < 2 ? await nearby(search.origin) : await searchByName(query, search.origin);
+  } catch (e) {
+    console.warn('Search failed:', e);
+    status = { key: 'key', limit: 'limit' }[reason(e)] || 'error';
+  }
   if (search.run !== run) return; // a newer search replaced this one
-  search.status = ok ? 'done' : 'error';
-  // Relevance order for places around the chosen area, then everything else by distance.
+  if (search.status !== 'key') search.status = status;
+  // Google's order for places around the chosen area, then everything else by distance.
   search.results = [...results.filter(isClose), ...results.filter((p) => !isClose(p))
     .sort((a, b) => S.distanceKm(search.origin, a) - S.distanceKm(search.origin, b))];
   if (tab === 'search') renderSearch();
-  if (map && moveMap) {
-    const close = results.filter(isClose);
-    if (query.length >= 2 && close.length) map.fitBounds(close.map((p) => [p.lat, p.lon]), { padding: [30, 30], maxZoom: 16 });
-    else if (search.origin) map.setView([search.origin.lat, search.origin.lon], 16);
-  }
+  if (moveMap) aim();
+}
+function needKey() {
+  search.status = 'setup';
+  if (tab === 'search') renderSearch();
 }
 
 // ---------- live location ----------
@@ -205,7 +298,7 @@ function watch() {
     me = { lat: coords.latitude, lon: coords.longitude };
     drawMe();
     if (!search.live) return;
-    const moved = !search.origin || S.distanceKm(search.origin, me) > 0.15;
+    const moved = !search.origin || S.distanceKm(search.origin, me) > 0.5;
     if (moved) {
       search.origin = me;
       // Refresh nearby places as you move, but leave a typed search alone.
@@ -223,6 +316,7 @@ function locationFailed(e) {
   if (tab === 'search') renderSearch();
 }
 function locate() {
+  if (!getKey()) { needKey(); return; }
   search.live = true;
   search.label = 'Current location';
   search.origin = me;
@@ -236,7 +330,7 @@ function locate() {
 function go(next) {
   tab = next;
   if (tab === 'search') {
-    if (search.status === 'idle') locate();
+    if (['idle', 'setup'].includes(search.status)) locate();
     else if (search.live) watch();
   } else stopWatching();
   render();
@@ -292,14 +386,14 @@ function setupStars(root, initial) {
 }
 
 function openPlace(seed, status) {
-  const existing = saved(seed.id);
-  const place = { categoryIds: [], notes: '', ordered: '', visited: '', score: null, ...seed, ...existing };
-  const manual = !seed.name;
+  const existing = savedFor(seed);
+  const place = { categoryIds: [], notes: '', ordered: '', visited: '', score: null, ...seed, ...existing, ...known(existing?.id) };
+  const manual = !existing && seed.id.startsWith('own:');
   const locked = existing?.status === 'rated';
   let mode = locked ? 'rated' : status || existing?.status || 'rated';
   let chosen = new Set(place.categoryIds);
   const d = sheet({
-    title: manual ? 'Add a place' : esc(place.name),
+    title: manual ? 'Add a place' : nameOf(place),
     sub: esc([place.kind, place.address].filter(Boolean).join(' · ')),
     dismissable: false,
     body: `${manual ? `<label class="field"><span>Name</span><input name="name" maxlength="200" autocomplete="off"></label>
@@ -311,6 +405,7 @@ function openPlace(seed, status) {
       <label class="field" data-rated><span>What you ordered</span><input name="ordered" maxlength="1000" value="${esc(place.ordered)}"></label>
       <label class="field"><span>Notes</span><textarea name="notes" maxlength="5000">${esc(place.notes)}</textarea></label>
       <label class="field" data-rated><span>Date you visited</span><input type="date" name="visited" value="${esc(place.visited)}"></label>
+      ${place.url ? `<p class="credit" style="padding:0"><a href="${esc(place.url)}" target="_blank" rel="noopener">Open in ${GMAPS}</a></p>` : ''}
       ${existing ? '<button type="button" class="btn danger" data-delete>Remove this place</button>' : ''}`,
     foot: '<p class="err" role="alert"></p><button type="button" class="btn main wide" data-save></button>',
   });
@@ -336,7 +431,7 @@ function openPlace(seed, status) {
       b.setAttribute('aria-pressed', chosen.has(b.dataset.pick));
     }
     if ('addCat' in b.dataset) openCategory(null, (id) => { chosen.add(id); drawCats(); });
-    if ('delete' in b.dataset && commit(S.deletePlace(state, place.id), `Removed ${place.name}`, true)) d.close();
+    if ('delete' in b.dataset && commit(S.deletePlace(state, place.id), `Removed ${place.name || 'the place'}`, true)) d.close();
     if ('save' in b.dataset) save();
   });
   function save() {
@@ -350,10 +445,10 @@ function openPlace(seed, status) {
       next.address = val('address');
       if ($('[name="here"]', d)?.checked) Object.assign(next, me);
     }
-    const problem = !next.name.trim() ? 'Give the restaurant a name.' : mode === 'rated' && next.score === null ? 'Pick a score first.' : '';
+    const problem = manual && !next.name.trim() ? 'Give the restaurant a name.' : mode === 'rated' && next.score === null ? 'Pick a score first.' : '';
     $('.err', d).textContent = problem;
     if (problem) return;
-    if (commit(S.upsertPlace(state, next), mode === 'rated' ? `Rated ${next.name.trim()} ${fmtScore(next.score)}` : 'Saved to Want to Try')) d.close();
+    if (commit(S.upsertPlace(state, next), mode === 'rated' ? `Rated ${next.name.trim() || 'it'} ${fmtScore(next.score)}` : 'Saved to Want to Try')) d.close();
   }
 }
 
@@ -426,6 +521,11 @@ function openFilter() {
       if (!pos) { $('.err', d).textContent = 'Turn on location to filter by distance.'; return; }
       me = { lat: pos.coords.latitude, lon: pos.coords.longitude };
     }
+    if (km) {
+      e.target.textContent = 'Checking distances…';
+      e.target.disabled = true;
+      await Promise.all(state.places.filter((p) => p.status === 'rated' && p.lat === null && S.isGoogle(p.id)).map((p) => fill(p.id)));
+    }
     filter.minScore = Number(min.value);
     filter.maxKm = km;
     d.close();
@@ -441,7 +541,7 @@ function openCity() {
   const d = sheet({
     title: 'Search near',
     body: `<button type="button" class="btn wide" data-here>${icon('pin')}Use my current location</button>
-      <label class="field"><span>City or neighborhood</span><input name="city" type="search" autocomplete="off" autocorrect="off"></label><div data-out aria-live="polite" style="min-height:220px"></div>`,
+      <label class="field"><span>City or neighborhood</span><input name="city" type="search" autocomplete="off" autocorrect="off"></label><div data-out aria-live="polite" style="min-height:220px"></div><p class="credit">Cities from <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a></p>`,
   });
   const out = $('[data-out]', d);
   let timer, run, cities = [];
@@ -469,6 +569,31 @@ function openCity() {
     d.close();
     runSearch();
   });
+}
+
+function openKey() {
+  const current = getKey();
+  const d = sheet({
+    title: 'Google key',
+    sub: 'Kept only on this device, and never put in a backup.',
+    dismissable: false,
+    body: `<ol class="steps"><li>In Google Cloud, create a project and turn on billing.</li><li>Turn on <strong>Maps JavaScript API</strong> and <strong>Places API (New)</strong>.</li><li>Create an API key. Limit it to those two APIs and to the website <strong>${esc(location.origin)}/*</strong></li><li>Set daily limits under Quotas so you don’t get charged by surprise.</li></ol>
+      <a class="btn" href="https://console.cloud.google.com/google/maps-apis/" target="_blank" rel="noopener">Open Google Cloud</a>
+      <label class="field"><span>${current ? `Replace the key ending in ${esc(current.slice(-4))}` : 'Paste your key'}</span><input name="key" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"></label>
+      ${current ? '<button type="button" class="btn danger" data-forget>Remove the key from this device</button>' : ''}`,
+    foot: '<p class="err" role="alert"></p><button type="button" class="btn main wide" data-save>Save key</button>',
+  });
+  // Google's code can only be started with one key, so a new key needs a fresh start.
+  const store = (key) => {
+    try { setKey(key); } catch { $('.err', d).textContent = 'Your phone would not save that. Free up some storage and try again.'; return; }
+    actions.reload();
+  };
+  $('[data-save]', d).onclick = () => {
+    const key = $('[name="key"]', d).value.trim();
+    if (/^[\w.-]{20,}$/.test(key)) store(key);
+    else $('.err', d).textContent = 'That doesn’t look like a whole key. Copy it again from Google.';
+  };
+  if (current) $('[data-forget]', d).onclick = () => store('');
 }
 
 function openBackup() {
@@ -506,6 +631,9 @@ function openBackup() {
 const actions = {
   backup: openBackup,
   filter: openFilter,
+  key: openKey,
+  names: retryNames,
+  reload: () => { sessionStorage.setItem('savor.tab', 'search'); location.reload(); },
   'clear-filters': clearFilters,
   'new-cat': () => openCategory(),
   city: openCity,
@@ -513,9 +641,9 @@ const actions = {
   retry: () => runSearch(),
   manual: () => openPlace({ id: `own:${crypto.randomUUID()}`, name: '', address: '', kind: '', lat: null, lon: null }),
   area: () => {
-    const c = map.getCenter().wrap();
+    const c = map.getCenter();
     stopWatching();
-    Object.assign(search, { origin: { lat: c.lat, lon: c.lng }, label: 'Map area', live: false });
+    Object.assign(search, { origin: { lat: c.lat(), lon: c.lng() }, label: 'Map area', live: false });
     runSearch({ moveMap: false });
   },
   'hide-tip': () => { sessionStorage.setItem('savor.tip', '1'); render(); },
@@ -531,7 +659,7 @@ document.addEventListener('click', (e) => {
   else if (cat) openCategory(cat);
   else if (want) {
     const place = search.results.find((p) => p.id === want);
-    if (saved(want)) openPlace(place);
+    if (savedFor(place)) openPlace(place);
     else commit(S.upsertPlace(state, { ...place, status: 'want', savedAt: Date.now() }), 'Saved to Want to Try', true);
   } else if (filterCat) {
     const i = filter.categoryIds.indexOf(filterCat);
@@ -542,10 +670,11 @@ document.addEventListener('click', (e) => {
   }
 });
 let typing;
-$('#q').addEventListener('input', () => { clearTimeout(typing); typing = setTimeout(runSearch, 400); });
+$('#q').addEventListener('input', () => { clearTimeout(typing); typing = setTimeout(runSearch, 800); });
 $('#q').addEventListener('keydown', (e) => { if (e.key === 'Enter') { clearTimeout(typing); e.target.blur(); runSearch(); } });
 window.addEventListener('storage', (e) => { if (e.key === S.KEY) { state = S.load().state; render(); } });
 
-render();
+go(sessionStorage.getItem('savor.tab') || 'list');
+sessionStorage.removeItem('savor.tab');
 if (damaged) toast('Your saved list couldn’t be read. A copy was kept on this device.');
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
