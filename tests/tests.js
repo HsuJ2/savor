@@ -1,5 +1,5 @@
 import * as S from '../js/store.js';
-import { fromFeature } from '../js/places.js';
+import { fromGoogle, reason } from '../js/places.js';
 
 const results = [];
 const test = (name, fn) => {
@@ -92,10 +92,30 @@ test('save then load gives the same state', () => {
 test('distance is about right', () => {
   eq(Math.round(S.distanceKm({ lat: 40, lon: -73 }, { lat: 41, lon: -73 })), 111);
 });
-test('search results become places', () => {
-  const p = fromFeature({ geometry: { coordinates: [-73.99, 40.73] }, properties: { osm_type: 'N', osm_id: 5, osm_value: 'fast_food', name: 'Joe', housenumber: '7', street: 'Carmine St', city: 'New York', state: 'NY' } });
-  eq(p, { id: 'osm:N5', name: 'Joe', address: '7 Carmine St, New York, NY', lat: 40.73, lon: -73.99, kind: 'Fast food' });
-  eq(fromFeature({ geometry: { coordinates: [0, 0] }, properties: { osm_type: 'N', osm_id: 6 } }), null);
+const google = (extra = {}) => ({ id: 'abc', displayName: 'Joe’s', formattedAddress: '7 Carmine St', location: { toJSON: () => ({ lat: 40.73, lng: -73.99 }) }, primaryTypeDisplayName: 'Pizza', ...extra });
+test('Google results become places', () => {
+  const { geoAt, ...p } = fromGoogle(google());
+  eq(p, { id: 'g:abc', name: 'Joe’s', address: '7 Carmine St', lat: 40.73, lon: -73.99, kind: 'Pizza', url: '', closed: false });
+  eq(fromGoogle(google({ displayName: null })), null);
+});
+test('Google names, addresses and types are never stored', () => {
+  const s = S.upsertPlace(S.emptyState(), { ...fromGoogle(google()), status: 'rated', score: 9, notes: 'Mine' });
+  eq([s.places[0].score, s.places[0].notes, s.places[0].lat], [9, 'Mine', 40.73]);
+  eq(/Joe|Carmine|Pizza/.test(JSON.stringify(s)), false);
+});
+test('Google positions expire after 30 days and stay out of backups', () => {
+  const at = (days) => S.upsertPlace(S.emptyState(), { ...fromGoogle(google()), status: 'rated', score: 9, geoAt: Date.now() - days * 864e5 });
+  eq([at(29).places[0].lat, at(31).places[0].lat, at(31).places[0].score], [40.73, null, 9]);
+  const back = S.parseBackup(S.makeBackup(at(1))).places[0];
+  eq([back.id, back.score, back.lat], ['g:abc', 9, null]);
+});
+test('older ratings are recognised in Google results', () => {
+  const s = build(place('osm:N1', { name: 'Joes Pizza', lat: 40.7301, lon: -73.99 }), place('own:2', { name: 'No pin' }));
+  const find = (name, lat = 40.73) => S.findSaved(s, { id: 'g:x', name, lat, lon: -73.99 })?.id ?? null;
+  eq([find('Joe’s Pizza'), find('Joe’s Pizza', 40.75), find('Other Bar'), find('No pin')], ['osm:N1', null, null, null]);
+});
+test('Google errors are told apart', () => {
+  eq([{ code: 'RESOURCE_EXHAUSTED' }, { code: 'PERMISSION_DENIED' }, { message: 'The provided API key is invalid.', code: 'INVALID_ARGUMENT' }, { code: 'NOT_FOUND' }, new Error('timeout')].map(reason), ['limit', 'key', 'key', 'gone', 'network']);
 });
 
 const failed = results.filter((r) => !r.ok);
